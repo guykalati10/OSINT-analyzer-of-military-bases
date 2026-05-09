@@ -1,0 +1,7 @@
+pandas
+pillow
+selenium
+webdriver-manager
+pydantic-ai-slim[google]
+google-genai
+python-dotenv

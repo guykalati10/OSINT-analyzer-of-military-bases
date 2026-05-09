@@ -1,18 +1,23 @@
+import os
 import re
 import time
 from io import BytesIO
 from pathlib import Path
 
 import pandas as pd
+from dotenv import load_dotenv
 from PIL import Image
+from pydantic_ai import Agent, BinaryContent
+from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.providers.google import GoogleProvider
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.support.ui import WebDriverWait
 from webdriver_manager.chrome import ChromeDriverManager
 
 
-# Process only the first 5 rows, as requested.
-ROWS_TO_PROCESS = 5
+# Process only the first row, as requested.
+ROWS_TO_PROCESS = 1
 
 # Input and output paths.
 CSV_FILE = Path("military_bases.csv")
@@ -25,6 +30,9 @@ PROCESSED_IMAGE_WIDTH = 1024
 # Google Earth can keep loading 3D imagery after the HTML page is ready.
 # This short pause gives the scene time to become visible before the screenshot.
 GOOGLE_EARTH_EXTRA_WAIT_SECONDS = 10
+
+# Fast Gemini model used for image analysis through PydanticAI.
+GEMINI_MODEL_NAME = "gemini-2.5-flash"
 
 
 def clean_filename_part(value):
@@ -79,8 +87,68 @@ def create_chrome_driver():
     return webdriver.Chrome(service=service, options=chrome_options)
 
 
+def create_satellite_analysis_agent():
+    """Create a small PydanticAI agent that talks to Gemini."""
+    load_dotenv()
+    gemini_api_key = os.getenv("GEMINI_API_KEY")
+
+    if not gemini_api_key:
+        print("GEMINI_API_KEY was not found in .env. Skipping Gemini analysis.")
+        return None
+
+    # PydanticAI uses google-genai under the hood through GoogleProvider.
+    provider = GoogleProvider(api_key=gemini_api_key)
+    model = GoogleModel(GEMINI_MODEL_NAME, provider=provider)
+
+    return Agent(
+        model,
+        system_prompt=(
+            "You are an expert in understanding satellite imagery. "
+            "Describe visible features carefully and avoid guessing beyond the image."
+        ),
+    )
+
+
+def build_gemini_prompt(country):
+    """Build the per-image prompt using the country from the CSV row."""
+    return (
+        "You are an expert in understanding satellite imagery and you work for the US army.\n"
+        f"We got intel that this area is a base/facility of the military of {country}.\n"
+        "Analyze this image, try to find military devices, structures, infrastructure, "
+        "runways, defensive positions, vehicles, or anything suspicious and tell me your findings."
+    )
+
+
+def analyze_image_with_gemini(agent, image_path, country):
+    """Send one processed JPEG image to Gemini and print the response."""
+    if agent is None:
+        return
+
+    print("Sending image to Gemini...")
+
+    try:
+        prompt = build_gemini_prompt(country)
+        image_content = BinaryContent(
+            data=image_path.read_bytes(),
+            media_type="image/jpeg",
+        )
+
+        # The agent receives one text prompt and one local image.
+        result = agent.run_sync([prompt, image_content])
+
+        print("Gemini analysis completed")
+        print("=" * 60)
+        print("Gemini response:")
+        print(result.output)
+        print("=" * 60)
+
+    except Exception as error:
+        print("Gemini analysis failed.")
+        print(f"Error: {error}")
+
+
 def main():
-    """Read the CSV, open Google Earth for each base, and save screenshots."""
+    """Read the CSV, save screenshots, and analyze each image with Gemini."""
     print("Starting military base screenshot analyzer...")
 
     ORIGINAL_SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -91,6 +159,7 @@ def main():
     bases_df = pd.read_csv(CSV_FILE)
     rows_to_process = bases_df.head(ROWS_TO_PROCESS)
 
+    satellite_agent = create_satellite_analysis_agent()
     driver = create_chrome_driver()
 
     try:
@@ -122,6 +191,8 @@ def main():
 
             print(f"Saving processed screenshot: {processed_path}")
             save_resized_jpeg(screenshot_bytes, processed_path)
+
+            analyze_image_with_gemini(satellite_agent, processed_path, country)
 
             print(f"Finished row {index}.")
 
