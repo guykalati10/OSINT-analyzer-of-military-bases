@@ -36,3 +36,8 @@ Thumbs.db
 output/
 reports/
 exports/
+
+
+*jpg
+*jpeg
+*png
