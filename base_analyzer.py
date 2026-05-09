@@ -116,6 +116,9 @@ def build_gemini_prompt(country):
         f"We got intel that this area is a base/facility of the military of {country}.\n"
         "Analyze this image, try to find military devices, structures, infrastructure, "
         "runways, defensive positions, vehicles, or anything suspicious and tell me your findings."
+        "Be concise.\n"
+        "Return short bullet points only.\n"
+        "Maximum 8 findings."
     )
 
 
