@@ -132,13 +132,64 @@ def create_satellite_analysis_agent():
     )
 
 
-def build_gemini_prompt(country):
-    """Build the per-image prompt using the country from the CSV row."""
-    return (
+def format_compact_text(text, max_characters=300):
+    """Keep history text short so the prompt stays compact."""
+    text = str(text).strip()
+
+    if len(text) <= max_characters:
+        return text
+
+    return text[:max_characters].rstrip() + "..."
+
+
+def format_compact_list(items, max_items=3):
+    """Keep history lists short by using only the first few items."""
+    compact_items = [format_compact_text(item, 120) for item in items[:max_items]]
+    return "; ".join(compact_items) if compact_items else "None"
+
+
+def format_analyst_history(analyst_history):
+    """Format previous analyst results into a compact prompt section."""
+    if not analyst_history:
+        return ""
+
+    history_lines = []
+
+    for history_item in analyst_history:
+        history_lines.append(
+            "Analyst {analyst_number}: findings={findings}; analysis={analysis}; "
+            "continue={things_to_continue_analyzing}; action={action}".format(
+                analyst_number=history_item["analyst_number"],
+                findings=format_compact_list(history_item["findings"]),
+                analysis=format_compact_text(history_item["analysis"]),
+                things_to_continue_analyzing=format_compact_list(
+                    history_item["things_to_continue_analyzing"]
+                ),
+                action=history_item["action"],
+            )
+        )
+
+    return "\n".join(history_lines)
+
+
+def build_gemini_prompt(country, analyst_history):
+    """Build the per-image prompt using the country and previous analyst history."""
+    prompt = (
         "You are an expert in understanding satellite imagery and you work for the US army.\n"
         f"We got intel that this area is a base/facility of the military of {country}.\n"
         "Analyze this image, try to find military devices, structures, infrastructure, "
         "runways, defensive positions, vehicles, or anything suspicious and tell me your findings.\n\n"
+    )
+
+    if analyst_history:
+        history_of_analysts = format_analyst_history(analyst_history)
+        prompt += (
+            "Here is the analysis of previous analysts about this area and their recommendations.\n"
+            "You can use this data but don't use it as fact, think for yourself:\n"
+            f"{history_of_analysts}\n\n"
+        )
+
+    prompt += (
         "Return exactly these structured fields:\n"
         "- findings: a list of visible findings from the image\n"
         "- analysis: a short overall explanation of what the image appears to show\n"
@@ -146,8 +197,10 @@ def build_gemini_prompt(country):
         "- action: choose exactly one of zoom-in, zoom-out, move-left, move-right, finish"
     )
 
+    return prompt
 
-def analyze_image_with_gemini(agent, image_path, country):
+
+def analyze_image_with_gemini(agent, image_path, country, analyst_history):
     """Send one processed JPEG image to Gemini and return structured output."""
     if agent is None:
         return None
@@ -155,7 +208,7 @@ def analyze_image_with_gemini(agent, image_path, country):
     print("Sending image to Gemini...")
 
     try:
-        prompt = build_gemini_prompt(country)
+        prompt = build_gemini_prompt(country, analyst_history)
         image_content = BinaryContent(
             data=image_path.read_bytes(),
             media_type="image/jpeg",
@@ -198,6 +251,19 @@ def print_analysis_result(analysis_result):
     print("Action:")
     print(analysis_result.action)
     print("=" * 60)
+
+
+def add_to_analyst_history(analyst_history, analyst_number, analysis_result):
+    """Save a compact record of one successful analyst response."""
+    analyst_history.append(
+        {
+            "analyst_number": analyst_number,
+            "findings": analysis_result.findings,
+            "analysis": analysis_result.analysis,
+            "things_to_continue_analyzing": analysis_result.things_to_continue_analyzing,
+            "action": analysis_result.action,
+        }
+    )
 
 
 def update_view_state(latitude, longitude, zoom, action):
@@ -256,6 +322,7 @@ def main():
                 f"Starting view: latitude {current_latitude}, "
                 f"longitude {current_longitude}, zoom {current_zoom}a"
             )
+            analyst_history = []
 
             for analyst_index in range(ANALYST_CALLS):
                 filename = f"base_{index}_{safe_country}_analyst_{analyst_index}.jpg"
@@ -292,11 +359,18 @@ def main():
                     satellite_agent,
                     processed_path,
                     country,
+                    analyst_history,
                 )
 
                 if analysis_result is None:
                     print("No Gemini result returned. Stopping analyst loop early.")
                     break
+
+                add_to_analyst_history(
+                    analyst_history,
+                    analyst_index + 1,
+                    analysis_result,
+                )
 
                 print("Analyst findings:")
                 print_bullet_list(analysis_result.findings)
