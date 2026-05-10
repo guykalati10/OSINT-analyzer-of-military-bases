@@ -3,10 +3,12 @@ import re
 import time
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 
 import pandas as pd
 from dotenv import load_dotenv
 from PIL import Image
+from pydantic import BaseModel
 from pydantic_ai import Agent, BinaryContent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google import GoogleProvider
@@ -33,6 +35,15 @@ GOOGLE_EARTH_EXTRA_WAIT_SECONDS = 10
 
 # Fast Gemini model used for image analysis through PydanticAI.
 GEMINI_MODEL_NAME = "gemini-2.5-flash"
+
+
+class SatelliteAnalysisResult(BaseModel):
+    """Structured output Gemini must return for one satellite image."""
+
+    findings: list[str]
+    analysis: str
+    things_to_continue_analyzing: list[str]
+    action: Literal["zoom-in", "zoom-out", "move-left", "move-right", "finish"]
 
 
 def clean_filename_part(value):
@@ -102,6 +113,9 @@ def create_satellite_analysis_agent():
 
     return Agent(
         model,
+        # This tells PydanticAI to ask Gemini for a structured object and
+        # validate the response against SatelliteAnalysisResult.
+        output_type=SatelliteAnalysisResult,
         system_prompt=(
             "You are an expert in understanding satellite imagery. "
             "Describe visible features carefully and avoid guessing beyond the image."
@@ -115,10 +129,12 @@ def build_gemini_prompt(country):
         "You are an expert in understanding satellite imagery and you work for the US army.\n"
         f"We got intel that this area is a base/facility of the military of {country}.\n"
         "Analyze this image, try to find military devices, structures, infrastructure, "
-        "runways, defensive positions, vehicles, or anything suspicious and tell me your findings."
-        "Be concise.\n"
-        "Return short bullet points only.\n"
-        "Maximum 8 findings."
+        "runways, defensive positions, vehicles, or anything suspicious and tell me your findings.\n\n"
+        "Return exactly these structured fields:\n"
+        "- findings: a list of visible findings from the image\n"
+        "- analysis: a short overall explanation of what the image appears to show\n"
+        "- things_to_continue_analyzing: a list of areas or objects worth checking next\n"
+        "- action: choose exactly one of zoom-in, zoom-out, move-left, move-right, finish"
     )
 
 
@@ -138,11 +154,19 @@ def analyze_image_with_gemini(agent, image_path, country):
 
         # The agent receives one text prompt and one local image.
         result = agent.run_sync([prompt, image_content])
+        analysis_result = result.output
 
         print("Gemini analysis completed")
         print("=" * 60)
-        print("Gemini response:")
-        print(result.output)
+        print("Gemini structured response:")
+        print("Findings:")
+        print(analysis_result.findings)
+        print("Analysis:")
+        print(analysis_result.analysis)
+        print("Things to continue analyzing:")
+        print(analysis_result.things_to_continue_analyzing)
+        print("Action:")
+        print(analysis_result.action)
         print("=" * 60)
 
     except Exception as error:
