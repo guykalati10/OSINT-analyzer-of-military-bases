@@ -21,6 +21,13 @@ from webdriver_manager.chrome import ChromeDriverManager
 # Process only the first row, as requested.
 ROWS_TO_PROCESS = 1
 
+# Analyst navigation settings.
+ANALYST_CALLS = 8
+INITIAL_ZOOM = 1500
+ZOOM_IN_FACTOR = 0.6
+ZOOM_OUT_FACTOR = 1.6
+MOVE_DELTA = 0.01
+
 # Input and output paths.
 CSV_FILE = Path("military_bases.csv")
 ORIGINAL_SCREENSHOTS_DIR = Path("screenshots_original")
@@ -53,11 +60,11 @@ def clean_filename_part(value):
     return text.strip("_") or "unknown"
 
 
-def build_google_earth_url(latitude, longitude):
-    """Build the Google Earth URL for a single latitude/longitude pair."""
+def build_google_earth_url(latitude, longitude, zoom):
+    """Build the Google Earth URL for a latitude, longitude, and zoom level."""
     return (
         f"https://earth.google.com/web/@"
-        f"{latitude},{longitude},1500a,35y,0h,0t,0r"
+        f"{latitude},{longitude},{zoom}a,35y,0h,0t,0r"
     )
 
 
@@ -139,9 +146,9 @@ def build_gemini_prompt(country):
 
 
 def analyze_image_with_gemini(agent, image_path, country):
-    """Send one processed JPEG image to Gemini and print the response."""
+    """Send one processed JPEG image to Gemini and return structured output."""
     if agent is None:
-        return
+        return None
 
     print("Sending image to Gemini...")
 
@@ -168,10 +175,32 @@ def analyze_image_with_gemini(agent, image_path, country):
         print("Action:")
         print(analysis_result.action)
         print("=" * 60)
+        return analysis_result
 
     except Exception as error:
         print("Gemini analysis failed.")
         print(f"Error: {error}")
+        return None
+
+
+def update_view_state(latitude, longitude, zoom, action):
+    """Update the next Google Earth view based on Gemini's requested action."""
+    if action == "zoom-in":
+        zoom *= ZOOM_IN_FACTOR
+        print(f"Next action: zooming in to {zoom:.2f}a")
+    elif action == "zoom-out":
+        zoom *= ZOOM_OUT_FACTOR
+        print(f"Next action: zooming out to {zoom:.2f}a")
+    elif action == "move-left":
+        longitude -= MOVE_DELTA
+        print(f"Next action: moving left to longitude {longitude}")
+    elif action == "move-right":
+        longitude += MOVE_DELTA
+        print(f"Next action: moving right to longitude {longitude}")
+    elif action == "finish":
+        print("Next action: finish")
+
+    return latitude, longitude, zoom
 
 
 def main():
@@ -192,34 +221,73 @@ def main():
     try:
         for index, row in rows_to_process.iterrows():
             country = row["country"]
-            latitude = row["latitude"]
-            longitude = row["longitude"]
+            current_latitude = row["latitude"]
+            current_longitude = row["longitude"]
+            current_zoom = INITIAL_ZOOM
 
             safe_country = clean_filename_part(country)
-            filename = f"base_{index}_{safe_country}.jpg"
-
-            original_path = ORIGINAL_SCREENSHOTS_DIR / filename
-            processed_path = PROCESSED_SCREENSHOTS_DIR / filename
-            google_earth_url = build_google_earth_url(latitude, longitude)
 
             print("-" * 60)
             print(f"Processing row {index}: {country}")
-            print(f"Latitude: {latitude}, Longitude: {longitude}")
-            print(f"Opening Google Earth URL: {google_earth_url}")
+            print(
+                f"Starting view: latitude {current_latitude}, "
+                f"longitude {current_longitude}, zoom {current_zoom}a"
+            )
 
-            driver.get(google_earth_url)
-            wait_for_page_to_load(driver)
+            for analyst_index in range(ANALYST_CALLS):
+                filename = f"base_{index}_{safe_country}_analyst_{analyst_index}.jpg"
 
-            print("Taking screenshot...")
-            screenshot_bytes = driver.get_screenshot_as_png()
+                original_path = ORIGINAL_SCREENSHOTS_DIR / filename
+                processed_path = PROCESSED_SCREENSHOTS_DIR / filename
+                google_earth_url = build_google_earth_url(
+                    current_latitude,
+                    current_longitude,
+                    current_zoom,
+                )
 
-            print(f"Saving original screenshot: {original_path}")
-            save_original_jpeg(screenshot_bytes, original_path)
+                print("-" * 60)
+                print(f"Analyst iteration {analyst_index + 1} of {ANALYST_CALLS}")
+                print(
+                    f"Current view: latitude {current_latitude}, "
+                    f"longitude {current_longitude}, zoom {current_zoom}a"
+                )
+                print(f"Opening Google Earth URL: {google_earth_url}")
 
-            print(f"Saving processed screenshot: {processed_path}")
-            save_resized_jpeg(screenshot_bytes, processed_path)
+                driver.get(google_earth_url)
+                wait_for_page_to_load(driver)
 
-            analyze_image_with_gemini(satellite_agent, processed_path, country)
+                print("Taking screenshot...")
+                screenshot_bytes = driver.get_screenshot_as_png()
+
+                print(f"Saving original screenshot: {original_path}")
+                save_original_jpeg(screenshot_bytes, original_path)
+
+                print(f"Saving processed screenshot: {processed_path}")
+                save_resized_jpeg(screenshot_bytes, processed_path)
+
+                analysis_result = analyze_image_with_gemini(
+                    satellite_agent,
+                    processed_path,
+                    country,
+                )
+
+                if analysis_result is None:
+                    print("No Gemini result returned. Stopping analyst loop early.")
+                    break
+
+                print(f"Analyst findings: {analysis_result.findings}")
+                print(f"Analyst action: {analysis_result.action}")
+
+                if analysis_result.action == "finish":
+                    print("Gemini chose finish. Stopping analyst loop early.")
+                    break
+
+                current_latitude, current_longitude, current_zoom = update_view_state(
+                    current_latitude,
+                    current_longitude,
+                    current_zoom,
+                    analysis_result.action,
+                )
 
             print(f"Finished row {index}.")
 
