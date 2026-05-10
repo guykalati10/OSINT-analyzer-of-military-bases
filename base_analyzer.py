@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import time
@@ -18,8 +19,8 @@ from selenium.webdriver.support.ui import WebDriverWait
 from webdriver_manager.chrome import ChromeDriverManager
 
 
-# Process only the first row, as requested.
-ROWS_TO_PROCESS = 1
+# Process the first 8 rows, as requested.
+ROWS_TO_PROCESS = 8
 
 # Analyst navigation settings.
 ANALYST_CALLS = 8
@@ -32,6 +33,7 @@ MOVE_DELTA = 0.01
 
 # Input and output paths.
 CSV_FILE = Path("military_bases.csv")
+DATA_FILE = Path("data.json")
 ORIGINAL_SCREENSHOTS_DIR = Path("screenshots_original")
 PROCESSED_SCREENSHOTS_DIR = Path("screenshots_processed")
 
@@ -73,6 +75,48 @@ def clean_filename_part(value):
     text = str(value).strip()
     text = re.sub(r"[^A-Za-z0-9_-]+", "_", text)
     return text.strip("_") or "unknown"
+
+
+def normalize_place_id(place_id):
+    """Convert place IDs to strings so CSV and JSON comparisons are stable."""
+    return str(place_id).strip()
+
+
+def load_existing_data():
+    """Load previous results from data.json, or return an empty list."""
+    if not DATA_FILE.exists():
+        return []
+
+    try:
+        with DATA_FILE.open("r", encoding="utf-8") as file:
+            data = json.load(file)
+
+        if isinstance(data, list):
+            return data
+
+        print("Warning: data.json does not contain a JSON list. Starting with empty data.")
+        return []
+
+    except (json.JSONDecodeError, OSError) as error:
+        print(f"Warning: could not load data.json ({error}). Starting with empty data.")
+        return []
+
+
+def save_data(data):
+    """Save all collected results to data.json."""
+    with DATA_FILE.open("w", encoding="utf-8") as file:
+        json.dump(data, file, indent=2, ensure_ascii=False)
+
+
+def place_already_analyzed(data, place_id):
+    """Return True if this place ID is already saved in data.json."""
+    normalized_place_id = normalize_place_id(place_id)
+
+    return any(
+        normalize_place_id(item.get("place_id")) == normalized_place_id
+        for item in data
+        if isinstance(item, dict)
+    )
 
 
 def build_google_earth_url(latitude, longitude, zoom):
@@ -424,6 +468,9 @@ def main():
     PROCESSED_SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
     print("Screenshot folders are ready.")
 
+    results_data = load_existing_data()
+    print(f"Loaded {len(results_data)} existing result(s) from {DATA_FILE}.")
+
     print(f"Reading CSV file: {CSV_FILE}")
     bases_df = pd.read_csv(CSV_FILE)
     rows_to_process = bases_df.head(ROWS_TO_PROCESS)
@@ -434,15 +481,21 @@ def main():
 
     try:
         for index, row in rows_to_process.iterrows():
+            place_id = normalize_place_id(row["id"])
             country = row["country"]
             current_latitude = row["latitude"]
             current_longitude = row["longitude"]
             current_zoom = INITIAL_ZOOM
 
+            if place_already_analyzed(results_data, place_id):
+                print(f"Skipping place {place_id}; already analyzed.")
+                continue
+
             safe_country = clean_filename_part(country)
+            processed_screenshot_paths = []
 
             print("-" * 60)
-            print(f"Processing row {index}: {country}")
+            print(f"Processing place {place_id} from row {index}: {country}")
             print(
                 f"Starting view: latitude {current_latitude}, "
                 f"longitude {current_longitude}, zoom {current_zoom}a"
@@ -479,6 +532,7 @@ def main():
 
                 print(f"Saving processed screenshot: {processed_path}")
                 save_resized_jpeg(screenshot_bytes, processed_path)
+                processed_screenshot_paths.append(str(processed_path))
 
                 analysis_result = analyze_image_with_gemini(
                     satellite_agent,
@@ -520,7 +574,28 @@ def main():
                 )
 
             print(f"Finished row {index}.")
-            generate_commander_report(commander_agent, country, analyst_history)
+            commander_report = generate_commander_report(
+                commander_agent,
+                country,
+                analyst_history,
+            )
+
+            results_data.append(
+                {
+                    "place_id": place_id,
+                    "country": country,
+                    "latitude": row["latitude"],
+                    "longitude": row["longitude"],
+                    "final_zoom": current_zoom,
+                    "analysts": analyst_history,
+                    "commander_report": (
+                        commander_report.model_dump() if commander_report else None
+                    ),
+                    "screenshots": processed_screenshot_paths,
+                }
+            )
+            save_data(results_data)
+            print(f"Saved results for place {place_id} to {DATA_FILE}.")
 
     finally:
         print("Closing Chrome...")
