@@ -2,6 +2,7 @@ pandas
 pillow
 selenium
 webdriver-manager
-pydantic-ai-slim[google]
+pydantic-ai-slim[google,openai]
 google-genai
+openai
 python-dotenv

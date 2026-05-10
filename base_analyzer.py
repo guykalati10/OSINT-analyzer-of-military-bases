@@ -8,7 +8,7 @@ from typing import Literal
 import pandas as pd
 from dotenv import load_dotenv
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pydantic_ai import Agent, BinaryContent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google import GoogleProvider
@@ -45,6 +45,9 @@ GOOGLE_EARTH_EXTRA_WAIT_SECONDS = 10
 # Fast Gemini model used for image analysis through PydanticAI.
 GEMINI_MODEL_NAME = "gemini-2.5-flash"
 
+# Cheap, fast OpenAI model used for the final commander report.
+COMMANDER_MODEL_NAME = "openai:gpt-5-mini"
+
 
 class SatelliteAnalysisResult(BaseModel):
     """Structured output Gemini must return for one satellite image."""
@@ -53,6 +56,16 @@ class SatelliteAnalysisResult(BaseModel):
     analysis: str
     things_to_continue_analyzing: list[str]
     action: Literal["zoom-in", "zoom-out", "move-left", "move-right", "finish"]
+
+
+class CommanderReport(BaseModel):
+    """Structured output the commander must return after all analyst reviews."""
+
+    summary: str
+    key_findings: list[str]
+    confidence_level: int = Field(ge=1, le=10)
+    final_assessment: str
+    recommended_next_steps: list[str]
 
 
 def clean_filename_part(value):
@@ -132,6 +145,27 @@ def create_satellite_analysis_agent():
     )
 
 
+def create_commander_agent():
+    """Create a PydanticAI commander agent that uses OpenAI."""
+    load_dotenv()
+    openai_api_key = os.getenv("OPENAI_API_KEY")
+
+    if not openai_api_key:
+        print("OPENAI_API_KEY was not found in .env. Skipping commander report.")
+        return None
+
+    # PydanticAI reads OPENAI_API_KEY from the environment for OpenAI models.
+    return Agent(
+        COMMANDER_MODEL_NAME,
+        # This gives us a validated CommanderReport object instead of free text.
+        output_type=CommanderReport,
+        system_prompt=(
+            "You are a commander reviewing satellite imagery analyst reports. "
+            "Synthesize observations carefully and avoid unsupported conclusions."
+        ),
+    )
+
+
 def format_compact_text(text, max_characters=300):
     """Keep history text short so the prompt stays compact."""
     text = str(text).strip()
@@ -205,6 +239,31 @@ def build_gemini_prompt(country, analyst_history):
     return prompt
 
 
+def build_commander_prompt(country, analyst_history):
+    """Build the final commander prompt from compact analyst history only."""
+    history_of_analysts = format_analyst_history(analyst_history)
+
+    if not history_of_analysts:
+        history_of_analysts = "No successful analyst history was collected."
+
+    return (
+        "You are a commander of military analysts reviewing satellite imagery analysis.\n"
+        f"Intel suggests this may be a military facility of {country}.\n"
+        "Below is the history of multiple analysts who reviewed different views of the same area.\n"
+        "Each analyst may be wrong, so do not blindly trust them.\n"
+        "Synthesize repeated findings, mention uncertainty, and create a final report.\n"
+        "Focus only on visible structures, infrastructure, roads, terrain, and uncertainty.\n"
+        "Do not provide tactical attack advice, targeting instructions, or operational military recommendations.\n\n"
+        f"{history_of_analysts}\n\n"
+        "Return exactly these structured fields:\n"
+        "- summary: a short report summary\n"
+        "- key_findings: repeated or important visible observations\n"
+        "- confidence_level: an integer from 1 to 10\n"
+        "- final_assessment: your overall assessment with uncertainty\n"
+        "- recommended_next_steps: non-tactical next steps for further analysis"
+    )
+
+
 def analyze_image_with_gemini(agent, image_path, country, analyst_history):
     """Send one processed JPEG image to Gemini and return structured output."""
     if agent is None:
@@ -233,6 +292,29 @@ def analyze_image_with_gemini(agent, image_path, country, analyst_history):
         return None
 
 
+def generate_commander_report(commander_agent, country, analyst_history):
+    """Generate and print the final commander report from analyst history."""
+    if commander_agent is None:
+        return None
+
+    print("-" * 60)
+    print("Generating final commander report...")
+
+    try:
+        prompt = build_commander_prompt(country, analyst_history)
+        result = commander_agent.run_sync(prompt)
+        commander_report = result.output
+
+        print("Commander report completed")
+        print_commander_report(commander_report)
+        return commander_report
+
+    except Exception as error:
+        print("Commander report failed.")
+        print(f"Error: {error}")
+        return None
+
+
 def print_bullet_list(items):
     """Print a list in a readable bullet format."""
     if not items:
@@ -255,6 +337,23 @@ def print_analysis_result(analysis_result):
     print_bullet_list(analysis_result.things_to_continue_analyzing)
     print("Action:")
     print(analysis_result.action)
+    print("=" * 60)
+
+
+def print_commander_report(commander_report):
+    """Print the final commander report in a clear terminal format."""
+    print("=" * 60)
+    print("Final Commander Report")
+    print("Summary:")
+    print(commander_report.summary)
+    print("Key findings:")
+    print_bullet_list(commander_report.key_findings)
+    print("Confidence level:")
+    print(commander_report.confidence_level)
+    print("Final assessment:")
+    print(commander_report.final_assessment)
+    print("Recommended next steps:")
+    print_bullet_list(commander_report.recommended_next_steps)
     print("=" * 60)
 
 
@@ -330,6 +429,7 @@ def main():
     rows_to_process = bases_df.head(ROWS_TO_PROCESS)
 
     satellite_agent = create_satellite_analysis_agent()
+    commander_agent = create_commander_agent()
     driver = create_chrome_driver()
 
     try:
@@ -420,6 +520,7 @@ def main():
                 )
 
             print(f"Finished row {index}.")
+            generate_commander_report(commander_agent, country, analyst_history)
 
     finally:
         print("Closing Chrome...")
