@@ -26,7 +26,7 @@ ANALYST_CALLS = 8
 INITIAL_ZOOM = 1500
 ZOOM_IN_FACTOR = 0.8
 ZOOM_OUT_FACTOR = 1.6
-MIN_ZOOM = 250
+MIN_ZOOM = 500
 MAX_ZOOM = 5000
 MOVE_DELTA = 0.01
 
@@ -178,7 +178,12 @@ def build_gemini_prompt(country, analyst_history):
         "You are an expert in understanding satellite imagery and you work for the US army.\n"
         f"We got intel that this area is a base/facility of the military of {country}.\n"
         "Analyze this image, try to find military devices, structures, infrastructure, "
-        "runways, defensive positions, vehicles, or anything suspicious and tell me your findings.\n\n"
+        "runways, defensive positions, vehicles, or anything suspicious and tell me your findings.\n"
+        "Only describe what is clearly visible in the current image.\n"
+        "Do not rely on previous analysts as facts.\n"
+        "If previous analysts mentioned something that is not visible now, "
+        "say that it is not visible in this image.\n"
+        "Avoid identifying specific text or equipment unless it is clearly readable/visible.\n\n"
     )
 
     if analyst_history:
@@ -266,14 +271,34 @@ def add_to_analyst_history(analyst_history, analyst_number, analysis_result):
     )
 
 
+def analysis_says_image_is_black(analysis_text):
+    """Check only clear black-image phrases so normal dark areas do not stop the loop."""
+    analysis_text = analysis_text.lower()
+    black_image_phrases = [
+        "completely black",
+        "entirely black",
+        "image is black",
+        "no visible satellite imagery",
+    ]
+
+    return any(phrase in analysis_text for phrase in black_image_phrases)
+
+
 def update_view_state(latitude, longitude, zoom, action):
     """Update the next Google Earth view based on Gemini's requested action."""
     if action == "zoom-in":
         if zoom <= MIN_ZOOM:
-            print("Minimum zoom reached. Cannot zoom in further.")
+            zoom = MIN_ZOOM
+            print("Minimum zoom reached. Keeping current zoom.")
         else:
-            zoom = max(zoom * ZOOM_IN_FACTOR, MIN_ZOOM)
-            print(f"Next action: zooming in to {zoom:.2f}a")
+            next_zoom = zoom * ZOOM_IN_FACTOR
+
+            if next_zoom < MIN_ZOOM:
+                zoom = MIN_ZOOM
+                print("Minimum zoom reached. Keeping current zoom.")
+            else:
+                zoom = next_zoom
+                print(f"Next action: zooming in to {zoom:.2f}a")
     elif action == "zoom-out":
         if zoom >= MAX_ZOOM:
             print("Maximum zoom reached. Cannot zoom out further.")
@@ -376,8 +401,11 @@ def main():
                 print_bullet_list(analysis_result.findings)
                 print(f"Analyst action: {analysis_result.action}")
 
-                if "black" in analysis_result.analysis.lower():
-                    print("Analysis says the image is black. Stopping analyst loop early.")
+                if analysis_says_image_is_black(analysis_result.analysis):
+                    print(
+                        "Analysis says the image is completely black. "
+                        "Stopping analyst loop early."
+                    )
                     break
 
                 if analysis_result.action == "finish":
