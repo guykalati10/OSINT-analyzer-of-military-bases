@@ -24,8 +24,10 @@ ROWS_TO_PROCESS = 1
 # Analyst navigation settings.
 ANALYST_CALLS = 8
 INITIAL_ZOOM = 1500
-ZOOM_IN_FACTOR = 0.6
+ZOOM_IN_FACTOR = 0.8
 ZOOM_OUT_FACTOR = 1.6
+MIN_ZOOM = 250
+MAX_ZOOM = 5000
 MOVE_DELTA = 0.01
 
 # Input and output paths.
@@ -164,17 +166,7 @@ def analyze_image_with_gemini(agent, image_path, country):
         analysis_result = result.output
 
         print("Gemini analysis completed")
-        print("=" * 60)
-        print("Gemini structured response:")
-        print("Findings:")
-        print(analysis_result.findings)
-        print("Analysis:")
-        print(analysis_result.analysis)
-        print("Things to continue analyzing:")
-        print(analysis_result.things_to_continue_analyzing)
-        print("Action:")
-        print(analysis_result.action)
-        print("=" * 60)
+        print_analysis_result(analysis_result)
         return analysis_result
 
     except Exception as error:
@@ -183,14 +175,45 @@ def analyze_image_with_gemini(agent, image_path, country):
         return None
 
 
+def print_bullet_list(items):
+    """Print a list in a readable bullet format."""
+    if not items:
+        print("- None")
+        return
+
+    for item in items:
+        print(f"- {item}")
+
+
+def print_analysis_result(analysis_result):
+    """Print Gemini's structured output in a beginner-friendly format."""
+    print("=" * 60)
+    print("Gemini structured response:")
+    print("Findings:")
+    print_bullet_list(analysis_result.findings)
+    print("Analysis:")
+    print(analysis_result.analysis)
+    print("Things to continue analyzing:")
+    print_bullet_list(analysis_result.things_to_continue_analyzing)
+    print("Action:")
+    print(analysis_result.action)
+    print("=" * 60)
+
+
 def update_view_state(latitude, longitude, zoom, action):
     """Update the next Google Earth view based on Gemini's requested action."""
     if action == "zoom-in":
-        zoom *= ZOOM_IN_FACTOR
-        print(f"Next action: zooming in to {zoom:.2f}a")
+        if zoom <= MIN_ZOOM:
+            print("Minimum zoom reached. Cannot zoom in further.")
+        else:
+            zoom = max(zoom * ZOOM_IN_FACTOR, MIN_ZOOM)
+            print(f"Next action: zooming in to {zoom:.2f}a")
     elif action == "zoom-out":
-        zoom *= ZOOM_OUT_FACTOR
-        print(f"Next action: zooming out to {zoom:.2f}a")
+        if zoom >= MAX_ZOOM:
+            print("Maximum zoom reached. Cannot zoom out further.")
+        else:
+            zoom = min(zoom * ZOOM_OUT_FACTOR, MAX_ZOOM)
+            print(f"Next action: zooming out to {zoom:.2f}a")
     elif action == "move-left":
         longitude -= MOVE_DELTA
         print(f"Next action: moving left to longitude {longitude}")
@@ -275,8 +298,13 @@ def main():
                     print("No Gemini result returned. Stopping analyst loop early.")
                     break
 
-                print(f"Analyst findings: {analysis_result.findings}")
+                print("Analyst findings:")
+                print_bullet_list(analysis_result.findings)
                 print(f"Analyst action: {analysis_result.action}")
+
+                if "black" in analysis_result.analysis.lower():
+                    print("Analysis says the image is black. Stopping analyst loop early.")
+                    break
 
                 if analysis_result.action == "finish":
                     print("Gemini chose finish. Stopping analyst loop early.")
