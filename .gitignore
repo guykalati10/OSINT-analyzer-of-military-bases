@@ -43,3 +43,6 @@ exports/
 *png
 
 data.json
+
+.venv/
+.venv311/

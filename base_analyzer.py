@@ -8,7 +8,7 @@ from typing import Literal
 
 import pandas as pd
 from dotenv import load_dotenv
-from PIL import Image
+from PIL import Image, ImageDraw
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, BinaryContent
 from pydantic_ai.models.google import GoogleModel
@@ -20,7 +20,7 @@ from webdriver_manager.chrome import ChromeDriverManager
 
 
 # Process the first 8 rows, as requested.
-ROWS_TO_PROCESS = 8
+ROWS_TO_PROCESS = 1
 
 # Analyst navigation settings.
 ANALYST_CALLS = 8
@@ -36,6 +36,7 @@ CSV_FILE = Path("military_bases.csv")
 DATA_FILE = Path("data.json")
 ORIGINAL_SCREENSHOTS_DIR = Path("screenshots_original")
 PROCESSED_SCREENSHOTS_DIR = Path("screenshots_processed")
+MOONDREAM_SCREENSHOTS_DIR = Path("screenshots_moondream")
 
 # Final processed image width. Height is calculated automatically.
 PROCESSED_IMAGE_WIDTH = 1024
@@ -49,6 +50,20 @@ GEMINI_MODEL_NAME = "gemini-2.5-flash"
 
 # Cheap, fast OpenAI model used for the final commander report.
 COMMANDER_MODEL_NAME = "openai:gpt-5-mini"
+
+# Objects Moondream should localize in every processed screenshot.
+MOONDREAM_OBJECTS_TO_CHECK = [
+    "building",
+    "aircraft",
+    "vehicle",
+    "ship",
+    "road",
+    "circular structure",
+]
+
+# Cache the Moondream model so it is created only once.
+MOONDREAM_MODEL = None
+MOONDREAM_DISABLED = False
 
 
 class SatelliteAnalysisResult(BaseModel):
@@ -116,6 +131,45 @@ def place_already_analyzed(data, place_id):
         normalize_place_id(item.get("place_id")) == normalized_place_id
         for item in data
         if isinstance(item, dict)
+    )
+
+
+def find_existing_place(data, place_id):
+    """Return the saved data.json record for one place, if it exists."""
+    normalized_place_id = normalize_place_id(place_id)
+
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+
+        if normalize_place_id(item.get("place_id")) == normalized_place_id:
+            return item
+
+    return None
+
+
+def place_has_gemini_history(place_record):
+    """Check whether this saved place already has Gemini analyst history."""
+    analysts = place_record.get("analysts", [])
+    return isinstance(analysts, list) and len(analysts) > 0
+
+
+def analyst_has_moondream(analyst_item):
+    """Check whether one analyst history item already has Moondream results."""
+    moondream_result = analyst_item.get("moondream")
+    return isinstance(moondream_result, dict) and bool(moondream_result)
+
+
+def place_has_moondream(place_record):
+    """Check whether every saved analyst item already has Moondream results."""
+    analysts = place_record.get("analysts", [])
+
+    if not isinstance(analysts, list) or not analysts:
+        return False
+
+    return all(
+        isinstance(analyst_item, dict) and analyst_has_moondream(analyst_item)
+        for analyst_item in analysts
     )
 
 
@@ -210,6 +264,169 @@ def create_commander_agent():
     )
 
 
+def get_moondream_model():
+    """Create the native Moondream vision model, or return None if unavailable."""
+    global MOONDREAM_MODEL
+    global MOONDREAM_DISABLED
+
+    if MOONDREAM_DISABLED:
+        return None
+
+    if MOONDREAM_MODEL is not None:
+        return MOONDREAM_MODEL
+
+    load_dotenv()
+    moondream_api_key = os.getenv("MOONDREAM_API_KEY")
+
+    if not moondream_api_key:
+        print("Warning: MOONDREAM_API_KEY was not found in .env. Skipping Moondream.")
+        MOONDREAM_DISABLED = True
+        return None
+
+    try:
+        import moondream as md
+
+        MOONDREAM_MODEL = md.vl(api_key=moondream_api_key)
+        return MOONDREAM_MODEL
+
+    except ImportError:
+        print("Warning: moondream package is not installed. Skipping Moondream.")
+        MOONDREAM_DISABLED = True
+        return None
+    except Exception as error:
+        print("Warning: could not start Moondream. Skipping Moondream.")
+        print(f"Error: {error}")
+        MOONDREAM_DISABLED = True
+        return None
+
+
+def get_detection_confidence(detection):
+    """Return a confidence score if Moondream included one."""
+    for key in ["confidence", "score", "probability"]:
+        if key in detection:
+            return detection[key]
+
+    return None
+
+
+def make_detection_label(object_name, detection):
+    """Build a short label for an annotated Moondream box."""
+    confidence = get_detection_confidence(detection)
+
+    if confidence is None:
+        return object_name
+
+    try:
+        return f"{object_name} {float(confidence):.2f}"
+    except (TypeError, ValueError):
+        return f"{object_name} {confidence}"
+
+
+def draw_moondream_boxes(image_path, detections_by_object):
+    """Save a copy of the image with Moondream boxes and labels drawn on it."""
+    image_path = Path(image_path)
+    MOONDREAM_SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    annotated_path = MOONDREAM_SCREENSHOTS_DIR / f"{image_path.stem}_moondream.jpg"
+    image = Image.open(image_path).convert("RGB")
+    draw = ImageDraw.Draw(image)
+    image_width, image_height = image.size
+
+    # Bright colors make labels easy to see on satellite imagery.
+    colors = ["red", "lime", "cyan", "yellow", "magenta", "orange"]
+
+    for object_index, object_name in enumerate(MOONDREAM_OBJECTS_TO_CHECK):
+        color = colors[object_index % len(colors)]
+        detections = detections_by_object.get(object_name, [])
+
+        for detection in detections:
+            try:
+                x_min = float(detection["x_min"]) * image_width
+                y_min = float(detection["y_min"]) * image_height
+                x_max = float(detection["x_max"]) * image_width
+                y_max = float(detection["y_max"]) * image_height
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            draw.rectangle([x_min, y_min, x_max, y_max], outline=color, width=3)
+
+            label = make_detection_label(object_name, detection)
+            text_box = draw.textbbox((x_min, y_min), label)
+            padding = 3
+            label_background = [
+                text_box[0] - padding,
+                text_box[1] - padding,
+                text_box[2] + padding,
+                text_box[3] + padding,
+            ]
+            draw.rectangle(label_background, fill=color)
+            draw.text((x_min, y_min), label, fill="black")
+
+    image.save(annotated_path, "JPEG", quality=95)
+    return str(annotated_path)
+
+
+def get_moondream_summary(model, image):
+    """Ask Moondream for a short visual summary of the screenshot."""
+    query_result = model.query(
+        image,
+        (
+            "Briefly summarize visible satellite-image features related to "
+            "buildings, aircraft, vehicles, ships, roads, and circular structures. "
+            "Keep it short and avoid speculation."
+        ),
+    )
+
+    return format_compact_text(query_result.get("answer", ""), 220)
+
+
+def compact_moondream_result(moondream_result):
+    """Keep the nested moondream dictionary small in data.json."""
+    return {
+        "objects_checked": moondream_result.get("objects_checked", []),
+        "detections": moondream_result.get("detections", {}),
+        "summary": moondream_result.get("summary", ""),
+    }
+
+
+def analyze_image_with_moondream(image_path):
+    """Run native Moondream detection/query on one processed screenshot."""
+    image_path = Path(image_path)
+    model = get_moondream_model()
+
+    if model is None:
+        return None
+
+    print("Running Moondream analysis...")
+
+    try:
+        image = Image.open(image_path).convert("RGB")
+        detections_by_object = {}
+        detection_counts = {}
+
+        for object_name in MOONDREAM_OBJECTS_TO_CHECK:
+            # Moondream detect returns localized objects with normalized boxes.
+            detect_result = model.detect(image, object_name)
+            detections = detect_result.get("objects", [])
+            detections_by_object[object_name] = detections
+            detection_counts[object_name] = len(detections)
+
+        summary = get_moondream_summary(model, image)
+        annotated_image = draw_moondream_boxes(image_path, detections_by_object)
+
+        return {
+            "objects_checked": MOONDREAM_OBJECTS_TO_CHECK,
+            "detections": detection_counts,
+            "summary": summary,
+            "moondream_annotated_image": annotated_image,
+        }
+
+    except Exception as error:
+        print("Warning: Moondream analysis failed. Continuing without it.")
+        print(f"Error: {error}")
+        return None
+
+
 def format_compact_text(text, max_characters=300):
     """Keep history text short so the prompt stays compact."""
     text = str(text).strip()
@@ -250,6 +467,38 @@ def format_analyst_history(analyst_history):
     return "\n".join(history_lines)
 
 
+def format_moondream_history(analyst_history):
+    """Format Moondream observations into a short commander prompt section."""
+    if not analyst_history:
+        return ""
+
+    history_lines = []
+
+    for history_item in analyst_history:
+        moondream_result = history_item.get("moondream")
+
+        if not isinstance(moondream_result, dict):
+            continue
+
+        detections = moondream_result.get("detections", {})
+        detection_text_parts = []
+
+        for object_name in MOONDREAM_OBJECTS_TO_CHECK:
+            count = detections.get(object_name, 0)
+            detection_text_parts.append(f"{object_name}={count}")
+
+        history_lines.append(
+            "Analyst {analyst_number} Moondream: detections=({detections}); "
+            "summary={summary}".format(
+                analyst_number=history_item.get("analyst_number", "?"),
+                detections=", ".join(detection_text_parts),
+                summary=format_compact_text(moondream_result.get("summary", ""), 180),
+            )
+        )
+
+    return "\n".join(history_lines)
+
+
 def build_gemini_prompt(country, analyst_history):
     """Build the per-image prompt using the country and previous analyst history."""
     prompt = (
@@ -284,11 +533,15 @@ def build_gemini_prompt(country, analyst_history):
 
 
 def build_commander_prompt(country, analyst_history):
-    """Build the final commander prompt from compact analyst history only."""
+    """Build the final commander prompt from compact analyst history."""
     history_of_analysts = format_analyst_history(analyst_history)
+    history_of_moondream = format_moondream_history(analyst_history)
 
     if not history_of_analysts:
         history_of_analysts = "No successful analyst history was collected."
+
+    if not history_of_moondream:
+        history_of_moondream = "No Moondream observations were collected."
 
     return (
         "You are a commander of military analysts reviewing satellite imagery analysis.\n"
@@ -298,7 +551,10 @@ def build_commander_prompt(country, analyst_history):
         "Synthesize repeated findings, mention uncertainty, and create a final report.\n"
         "Focus only on visible structures, infrastructure, roads, terrain, and uncertainty.\n"
         "Do not provide tactical attack advice, targeting instructions, or operational military recommendations.\n\n"
+        "Gemini analyst history:\n"
         f"{history_of_analysts}\n\n"
+        "Compact Moondream observations:\n"
+        f"{history_of_moondream}\n\n"
         "Return exactly these structured fields:\n"
         "- summary: a short report summary\n"
         "- key_findings: repeated or important visible observations\n"
@@ -401,17 +657,70 @@ def print_commander_report(commander_report):
     print("=" * 60)
 
 
-def add_to_analyst_history(analyst_history, analyst_number, analysis_result):
+def add_to_analyst_history(
+    analyst_history,
+    analyst_number,
+    analysis_result,
+    moondream_result=None,
+):
     """Save a compact record of one successful analyst response."""
-    analyst_history.append(
-        {
-            "analyst_number": analyst_number,
-            "findings": analysis_result.findings,
-            "analysis": analysis_result.analysis,
-            "things_to_continue_analyzing": analysis_result.things_to_continue_analyzing,
-            "action": analysis_result.action,
-        }
-    )
+    history_item = {
+        "analyst_number": analyst_number,
+        "findings": analysis_result.findings,
+        "analysis": analysis_result.analysis,
+        "things_to_continue_analyzing": analysis_result.things_to_continue_analyzing,
+        "action": analysis_result.action,
+    }
+
+    if moondream_result is not None:
+        history_item["moondream"] = compact_moondream_result(moondream_result)
+        history_item["moondream_annotated_image"] = moondream_result.get(
+            "moondream_annotated_image"
+        )
+
+    analyst_history.append(history_item)
+
+
+def add_moondream_to_saved_place(place_record):
+    """Run Moondream on saved screenshots and update saved analyst history."""
+    analysts = place_record.get("analysts", [])
+    screenshots = place_record.get("screenshots", [])
+
+    if not isinstance(analysts, list) or not isinstance(screenshots, list):
+        print("Warning: saved place is missing analysts or screenshots.")
+        return False
+
+    added_moondream = False
+
+    for analyst_index, analyst_item in enumerate(analysts):
+        if not isinstance(analyst_item, dict):
+            continue
+
+        if analyst_has_moondream(analyst_item):
+            continue
+
+        if analyst_index >= len(screenshots):
+            print("Warning: no saved screenshot found for one analyst item.")
+            continue
+
+        screenshot_path = Path(screenshots[analyst_index])
+
+        if not screenshot_path.exists():
+            print(f"Warning: saved screenshot does not exist: {screenshot_path}")
+            continue
+
+        moondream_result = analyze_image_with_moondream(screenshot_path)
+
+        if moondream_result is None:
+            continue
+
+        analyst_item["moondream"] = compact_moondream_result(moondream_result)
+        analyst_item["moondream_annotated_image"] = moondream_result.get(
+            "moondream_annotated_image"
+        )
+        added_moondream = True
+
+    return added_moondream
 
 
 def analysis_says_image_is_black(analysis_text):
@@ -466,6 +775,7 @@ def main():
 
     ORIGINAL_SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
     PROCESSED_SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    MOONDREAM_SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
     print("Screenshot folders are ready.")
 
     results_data = load_existing_data()
@@ -477,7 +787,7 @@ def main():
 
     satellite_agent = create_satellite_analysis_agent()
     commander_agent = create_commander_agent()
-    driver = create_chrome_driver()
+    driver = None
 
     try:
         for index, row in rows_to_process.iterrows():
@@ -486,9 +796,30 @@ def main():
             current_latitude = row["latitude"]
             current_longitude = row["longitude"]
             current_zoom = INITIAL_ZOOM
+            existing_place = find_existing_place(results_data, place_id)
 
-            if place_already_analyzed(results_data, place_id):
-                print(f"Skipping place {place_id}; already analyzed.")
+            if existing_place and place_has_gemini_history(existing_place):
+                if place_has_moondream(existing_place):
+                    print("Skipping place, Moondream already exists.")
+                    continue
+
+                print("Gemini exists but Moondream missing, running Moondream only.")
+                added_moondream = add_moondream_to_saved_place(existing_place)
+
+                if added_moondream:
+                    commander_report = generate_commander_report(
+                        commander_agent,
+                        country,
+                        existing_place.get("analysts", []),
+                    )
+                    existing_place["commander_report"] = (
+                        commander_report.model_dump() if commander_report else None
+                    )
+                    save_data(results_data)
+                    print(f"Updated Moondream results for place {place_id}.")
+                else:
+                    print("Warning: no Moondream results were added for this place.")
+
                 continue
 
             safe_country = clean_filename_part(country)
@@ -501,6 +832,9 @@ def main():
                 f"longitude {current_longitude}, zoom {current_zoom}a"
             )
             analyst_history = []
+
+            if driver is None:
+                driver = create_chrome_driver()
 
             for analyst_index in range(ANALYST_CALLS):
                 filename = f"base_{index}_{safe_country}_analyst_{analyst_index}.jpg"
@@ -545,10 +879,13 @@ def main():
                     print("No Gemini result returned. Stopping analyst loop early.")
                     break
 
+                moondream_result = analyze_image_with_moondream(processed_path)
+
                 add_to_analyst_history(
                     analyst_history,
                     analyst_index + 1,
                     analysis_result,
+                    moondream_result,
                 )
 
                 print("Analyst findings:")
@@ -580,26 +917,32 @@ def main():
                 analyst_history,
             )
 
-            results_data.append(
-                {
-                    "place_id": place_id,
-                    "country": country,
-                    "latitude": row["latitude"],
-                    "longitude": row["longitude"],
-                    "final_zoom": current_zoom,
-                    "analysts": analyst_history,
-                    "commander_report": (
-                        commander_report.model_dump() if commander_report else None
-                    ),
-                    "screenshots": processed_screenshot_paths,
-                }
-            )
+            place_result = {
+                "place_id": place_id,
+                "country": country,
+                "latitude": row["latitude"],
+                "longitude": row["longitude"],
+                "final_zoom": current_zoom,
+                "analysts": analyst_history,
+                "commander_report": (
+                    commander_report.model_dump() if commander_report else None
+                ),
+                "screenshots": processed_screenshot_paths,
+            }
+
+            if existing_place:
+                existing_place.clear()
+                existing_place.update(place_result)
+            else:
+                results_data.append(place_result)
+
             save_data(results_data)
             print(f"Saved results for place {place_id} to {DATA_FILE}.")
 
     finally:
-        print("Closing Chrome...")
-        driver.quit()
+        if driver is not None:
+            print("Closing Chrome...")
+            driver.quit()
 
     print("Done. All requested screenshots were processed.")
 
