@@ -20,7 +20,7 @@ from webdriver_manager.chrome import ChromeDriverManager
 
 
 # Process the first 8 rows, as requested.
-ROWS_TO_PROCESS = 1
+ROWS_TO_PROCESS = 9
 
 # Analyst navigation settings.
 ANALYST_CALLS = 8
